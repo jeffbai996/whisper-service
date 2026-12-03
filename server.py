@@ -316,7 +316,7 @@ def _language_or_none(language: str | None) -> str | None:
 def transcribe(path: str, language: str | None, *, initial_prompt: str | None = None,
                beam_size: int = 5, want_segments: bool = False,
                multilingual: bool = False, want_words: bool = False,
-               vad: bool | None = None) -> dict:
+               vad: bool | None = None, on_segment=None) -> dict:
     """Transcribe one file.
 
     `want_segments` returns Whisper's own sentence boundaries with start/end
@@ -338,7 +338,7 @@ def transcribe(path: str, language: str | None, *, initial_prompt: str | None = 
         with _using_model() as model:
             return _run(model, wav, language=language, initial_prompt=initial_prompt,
                         beam_size=beam_size, want_segments=want_segments or want_words,
-                        multilingual=multilingual, t0=t0, want_words=want_words, vad=vad)
+                        multilingual=multilingual, t0=t0, want_words=want_words, vad=vad, on_segment=on_segment)
     finally:
         if wav != path:
             try:
@@ -349,7 +349,7 @@ def transcribe(path: str, language: str | None, *, initial_prompt: str | None = 
 
 def _run(model, wav: str, *, language: str | None, initial_prompt: str | None,
          beam_size: int, want_segments: bool, multilingual: bool, t0: float,
-         want_words: bool = False, vad: bool | None = None) -> dict:
+         want_words: bool = False, vad: bool | None = None, on_segment=None) -> dict:
     """Decode one wav with a model the caller holds."""
     segments, info = model.transcribe(
         wav,
@@ -365,19 +365,20 @@ def _run(model, wav: str, *, language: str | None, initial_prompt: str | None,
         word_timestamps=want_words,
     )
     # `segments` is a generator: consume it once, here.
-    spans = [
-        {
-            "start": round(float(getattr(s, "start", 0.0) or 0.0), 3),
-            "end": round(float(getattr(s, "end", 0.0) or 0.0), 3),
-            "text": s.text.strip(),
-            **({"words": [
-                {"word": w.word.strip(), "start": round(float(w.start), 3), "end": round(float(w.end), 3)}
-                for w in (getattr(s, "words", None) or []) if w.word.strip()
-            ]} if want_words else {}),
-        }
-        for s in segments
-    ]
-    spans = [s for s in spans if s["text"]]
+    spans = []
+    for s in segments:
+        text = s.text.strip()
+        if not text:
+            continue
+        if on_segment:
+            on_segment(text)
+        span = {"start": round(float(getattr(s, "start", 0.0) or 0.0), 3),
+                "end": round(float(getattr(s, "end", 0.0) or 0.0), 3), "text": text}
+        if want_words:
+            span["words"] = [{"word": w.word.strip(), "start": round(float(w.start), 3),
+                              "end": round(float(w.end), 3)}
+                             for w in (getattr(s, "words", None) or []) if w.word.strip()]
+        spans.append(span)
     result = {
         "text": " ".join(s["text"] for s in spans).strip(),
         "language": info.language,
@@ -439,8 +440,37 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
+    def _native_result(self, stream, decode, *args, **options):
+        if not stream:
+            self._send(200, decode(*args, **options))
+            return
+        started = False
+
+        def emit(frame):
+            nonlocal started
+            if not started:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                started = True
+            self.wfile.write(json.dumps(frame).encode() + b"\n")
+            self.wfile.flush()
+
+        try:
+            result = decode(*args, **options, on_segment=lambda text: emit({"segment": text}))
+            emit({"result": result})
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception:
+            if not started:
+                raise
+            emit({"error": "Transcription interrupted"})
+
     def _handle_native(self, raw: bytes, ctype: str, query: dict):
         language = (query.get("language") or [None])[0]
+        stream = query.get("stream") == ["1"]
         opts: dict = {}
         if ctype.startswith("application/json"):
             req = json.loads(raw)
@@ -448,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
             if not path or not os.path.isfile(path):
                 self._send(400, {"error": "missing or invalid 'path'"})
                 return
-            self._send(200, transcribe(
+            self._native_result(stream, transcribe,
                 path, req.get("language") or language,
                 initial_prompt=req.get("initial_prompt"),
                 beam_size=int(req.get("beam_size") or 5),
@@ -456,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
                 multilingual=req.get("multilingual") is True,
                 want_words=req.get("words") is True,
                 vad=req["vad"] if isinstance(req.get("vad"), bool) else None,
-            ))
+            )
             return
         if ctype.startswith("multipart/form-data"):
             payload, fields = _parse_multipart(raw, ctype)
@@ -473,7 +503,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             payload = raw
             opts = _flag_opts(lambda name: (query.get(name) or [None])[0])
-        self._send(200, self._transcribe_upload(payload, language, **opts))
+        self._native_result(stream, self._transcribe_upload, payload, language, **opts)
 
     def _handle_openai(self, raw: bytes, ctype: str):
         """OpenAI /v1/audio/transcriptions, which OpenAI-compatible clients such as Open WebUI speak."""

@@ -607,3 +607,28 @@ def test_a_server_with_a_model_or_a_request_does_not_exit():
     assert server.should_exit(now=10_000, last_used=0, exit_s=900, in_flight=0, loaded=True) is False
     assert server.should_exit(now=10_000, last_used=0, exit_s=900, in_flight=1, loaded=False) is False
     assert server.should_exit(now=10_000, last_used=9_500, exit_s=900, in_flight=0, loaded=False) is False
+
+
+def test_transcription_stream_yields_a_segment_while_decode_is_running(live_server, fake_model, monkeypatch, tmp_path):
+    proceed = threading.Event()
+
+    def segments():
+        yield FakeSegment("first")
+        assert proceed.wait(3)
+        yield FakeSegment("second")
+
+    monkeypatch.setattr(fake_model, "transcribe", lambda *_args, **_kwargs: (segments(), FakeInfo()))
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"fixture")
+    request = urllib.request.Request(live_server + "/transcribe?stream=1",
+                                    data=json.dumps({"path": str(clip)}).encode(),
+                                    headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert response.headers.get_content_type() == "application/x-ndjson"
+            assert json.loads(response.readline()) == {"segment": "first"}
+            proceed.set()
+            assert json.loads(response.readline()) == {"segment": "second"}
+            assert json.loads(response.readline())["result"]["text"] == "first second"
+    finally:
+        proceed.set()

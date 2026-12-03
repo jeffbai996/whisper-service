@@ -41,7 +41,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 UPSTREAMS = [url.strip().rstrip("/") for url in os.environ.get("WHISPER_UPSTREAMS", "").split(",") if url.strip()]
 HOST = os.environ.get("WHISPER_HOST", "127.0.0.1")
@@ -91,8 +91,13 @@ def forward(method: str, path: str, body: bytes | None, content_type: str | None
         headers = {"Content-Type": content_type} if content_type else {}
         request = urllib.request.Request(base + path, data=body, headers=headers, method=method)
         try:
-            with opener(request, timeout=timeout) as response:
-                return response.status, response.headers.get("Content-Type", "application/json"), response.read(), base
+            response = opener(request, timeout=timeout)
+            content = response.headers.get("Content-Type", "application/json")
+            if (path.startswith("/transcribe?") and parse_qs(urlsplit(path).query).get("stream") == ["1"]
+                    and content.split(";")[0] == "application/x-ndjson"):
+                return response.status, content, response, base
+            with response:
+                return response.status, content, response.read(), base
         except urllib.error.HTTPError as error:
             if error.code >= 500:
                 continue
@@ -252,7 +257,18 @@ class Handler(BaseHTTPRequestHandler):
             status, content_type, payload, used = 500, "application/json", json.dumps(
                 {"error": f"{type(error).__name__}: {error}"}).encode(), None
         print(f"[whisper-router] {parts.path} -> {used or 'none'} {status}", flush=True)
-        self._send(status, content_type, payload)
+        if isinstance(payload, bytes):
+            self._send(status, content_type, payload)
+            return
+        with payload:
+            self.close_connection = True
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for line in payload:
+                self.wfile.write(line)
+                self.wfile.flush()
 
 
 def _serve(host: str, port: int) -> None:
