@@ -1,7 +1,9 @@
 """The router: no model, forwards to the first transcription server that answers."""
+import errno
 import io
 import json
 import urllib.error
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -32,6 +34,26 @@ class Upstreams:
 
 
 OK = (200, b'{"text": "hello"}')
+
+
+def test_gateway_listener_retries_until_its_address_is_available(monkeypatch, capsys):
+    host, port = "192.0.2.1", 8899
+    server = MagicMock()
+    bind = Mock(side_effect=[OSError(errno.EADDRNOTAVAIL, "address unavailable")] * 2 + [server])
+    sleep = Mock()
+    monkeypatch.setattr(router, "ThreadingHTTPServer", bind)
+    monkeypatch.setattr(router.time, "sleep", sleep)
+
+    router._serve_gateway(host, port)
+
+    assert bind.call_count == 3
+    bind.assert_called_with((host, port), router.Handler)
+    assert sleep.call_count == 2
+    sleep.assert_called_with(router.GATEWAY_BIND_RETRY_S)
+    server.serve_forever.assert_called_once_with()
+    logs = capsys.readouterr().out
+    assert logs.count("unavailable (") == 1
+    assert f"gateway listener ready at {host}:{port}" in logs
 
 
 def test_a_server_local_path_is_uploaded_with_its_options(tmp_path):

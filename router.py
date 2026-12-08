@@ -50,6 +50,7 @@ OPENAI_HOST = os.environ.get("WHISPER_OPENAI_HOST", "172.17.0.1")
 OPENAI_PORT = int(os.environ.get("WHISPER_OPENAI_PORT", "8899"))
 TIMEOUT_S = float(os.environ.get("WHISPER_ROUTER_TIMEOUT_S", "900"))
 HEALTH_TIMEOUT_S = 5.0
+GATEWAY_BIND_RETRY_S = 2.0
 UPLOAD_SHRINK_BYTES = 25 * 1024 * 1024
 LOCAL_URL = os.environ.get("WHISPER_LOCAL_URL", "").strip().rstrip("/")
 LOCAL_START = shlex.split(os.environ.get("WHISPER_LOCAL_START", ""))
@@ -271,17 +272,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
 
 
-def _serve(host: str, port: int) -> None:
-    threading.Thread(target=ThreadingHTTPServer((host, port), Handler).serve_forever, daemon=True).start()
+def _serve_gateway(host: str, port: int) -> None:
+    """Retry the gateway bind in the background while the native listener serves."""
+    logged_failure = False
+    while True:
+        try:
+            server = ThreadingHTTPServer((host, port), Handler)
+        except OSError as error:
+            if not logged_failure:
+                print(f"[whisper-router] gateway listener {host}:{port} unavailable ({error}); retrying", flush=True)
+                logged_failure = True
+            time.sleep(GATEWAY_BIND_RETRY_S)
+        else:
+            break
+    print(f"[whisper-router] gateway listener ready at {host}:{port}", flush=True)
+    with server:
+        server.serve_forever()
 
 
 if __name__ == "__main__":
     if not UPSTREAMS:
         raise SystemExit("WHISPER_UPSTREAMS is empty")
-    if OPENAI_HOST:
-        try:
-            _serve(OPENAI_HOST, OPENAI_PORT)
-        except OSError as error:
-            print(f"[whisper-router] gateway listener unavailable ({error}); loopback only", flush=True)
-    print(f"[whisper-router] {HOST}:{PORT} -> {', '.join(UPSTREAMS)}", flush=True)
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+        print(f"[whisper-router] {HOST}:{PORT} -> {', '.join(UPSTREAMS)}", flush=True)
+        if OPENAI_HOST:
+            threading.Thread(target=_serve_gateway, args=(OPENAI_HOST, OPENAI_PORT), daemon=True).start()
+        server.serve_forever()
