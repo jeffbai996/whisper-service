@@ -247,6 +247,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parts = urlsplit(self.path)
+        if parts.path == "/warm":
+            # Speculation should never start fallback workers.
+            self._send(*forward("POST", "/warm", b"", None, UPSTREAMS[:1], timeout=30)[:3])
+            return
         if parts.path not in ("/transcribe", "/v1/audio/transcriptions"):
             self._send(404, "application/json", b'{"error": "not found"}')
             return

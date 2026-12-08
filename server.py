@@ -429,7 +429,10 @@ class Handler(BaseHTTPRequestHandler):
         ctype = self.headers.get("Content-Type", "")
         raw = self.rfile.read(length)
         try:
-            if path == "/transcribe":
+            if path == "/warm":
+                with _using_model():
+                    self._send(200, {"loaded": True})
+            elif path == "/transcribe":
                 self._handle_native(raw, ctype, query)
             elif path == "/v1/audio/transcriptions":
                 self._handle_openai(raw, ctype)
