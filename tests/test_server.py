@@ -428,14 +428,14 @@ def test_scratch_path_does_not_fall_back_to_default_tempdir(tmp_path, monkeypatc
 def test_upload_temp_file_is_removed(live_server, monkeypatch):
     """An uploaded clip is written to scratch; it must not survive the request."""
     written: list[str] = []
-    real_mktemp = server.tempfile.mktemp
+    real_mkstemp = server.tempfile.mkstemp
 
     def spy(*args, **kwargs):
-        path = real_mktemp(*args, **kwargs)
+        fd, path = real_mkstemp(*args, **kwargs)
         written.append(path)
-        return path
+        return fd, path
 
-    monkeypatch.setattr(server.tempfile, "mktemp", spy)
+    monkeypatch.setattr(server.tempfile, "mkstemp", spy)
     body, ctype = _multipart({})
     status, _, _ = _post(live_server, "/v1/audio/transcriptions", body, ctype)
     assert status == 200
@@ -632,3 +632,9 @@ def test_transcription_stream_yields_a_segment_while_decode_is_running(live_serv
             assert json.loads(response.readline())["result"]["text"] == "first second"
     finally:
         proceed.set()
+
+def test_failed_conversion_removes_partial_wav(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "SCRATCH", str(tmp_path))
+    with pytest.raises(server.subprocess.CalledProcessError):
+        server._to_wav(str(tmp_path / "missing"))
+    assert list(tmp_path.iterdir()) == []

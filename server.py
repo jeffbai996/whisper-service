@@ -246,16 +246,22 @@ def _scratch_path(suffix: str) -> str:
     # The configured volume is an explicit placement contract. Falling back to
     # tempfile's default would silently put large WAVs back on the root SSD.
     os.makedirs(SCRATCH, exist_ok=True)
-    return tempfile.mktemp(suffix=suffix, dir=SCRATCH)
+    fd, path = tempfile.mkstemp(suffix=suffix, dir=SCRATCH)
+    os.close(fd)
+    return path
 
 
 def _to_wav(src: str) -> str:
     """ffmpeg-convert any audio to 16kHz mono wav. Returns temp path."""
     dst = _scratch_path(".wav")
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", src, "-ar", "16000", "-ac", "1", dst],
-        check=True, capture_output=True,
-    )
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", src, "-ar", "16000", "-ac", "1", dst],
+            check=True, capture_output=True,
+        )
+    except BaseException:
+        os.unlink(dst)
+        raise
     return dst
 
 
@@ -559,9 +565,9 @@ class Handler(BaseHTTPRequestHandler):
     def _transcribe_upload(self, payload: bytes, language: str | None,
                            **opts) -> dict:
         tmp = _scratch_path(".audio")
-        with open(tmp, "wb") as f:
-            f.write(payload)
         try:
+            with open(tmp, "wb") as f:
+                f.write(payload)
             return transcribe(tmp, language, **opts)
         finally:
             try:
