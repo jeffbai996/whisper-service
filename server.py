@@ -67,7 +67,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from av import FFmpegError
 from faster_whisper import WhisperModel
+from faster_whisper.audio import decode_audio
 
 MODEL_NAME = os.environ.get("WHISPER_MODEL", "large-v3-turbo")
 DEVICE = os.environ.get("WHISPER_DEVICE", "cuda")
@@ -333,12 +335,26 @@ def transcribe(path: str, language: str | None, *, initial_prompt: str | None = 
     on unless `multilingual`: film dialogue under a score is lost to it.
     """
     t0 = time.time()
+    with _model_input(path) as audio, _using_model() as model:
+        return _run(model, audio, language=language, initial_prompt=initial_prompt,
+                    beam_size=beam_size, want_segments=want_segments or want_words,
+                    multilingual=multilingual, t0=t0, want_words=want_words, vad=vad, on_segment=on_segment)
+
+
+@contextlib.contextmanager
+def _model_input(path):
+    """Decode small browser recordings directly into Whisper's mono sample array."""
+    if path.lower().endswith((".webm", ".m4a", ".mp4", ".ogg", ".wav")) and os.path.getsize(path) <= 8 * 1024 * 1024:
+        try:
+            audio = decode_audio(path)
+        except (FFmpegError, ValueError, RuntimeError, ZeroDivisionError):
+            pass  # Retry unusual containers with the system decoder.
+        else:
+            yield audio
+            return
     wav = _to_wav(path)
     try:
-        with _using_model() as model:
-            return _run(model, wav, language=language, initial_prompt=initial_prompt,
-                        beam_size=beam_size, want_segments=want_segments or want_words,
-                        multilingual=multilingual, t0=t0, want_words=want_words, vad=vad, on_segment=on_segment)
+        yield wav
     finally:
         if wav != path:
             try:
