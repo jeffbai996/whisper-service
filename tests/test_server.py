@@ -638,3 +638,22 @@ def test_failed_conversion_removes_partial_wav(tmp_path, monkeypatch):
     with pytest.raises(server.subprocess.CalledProcessError):
         server._to_wav(str(tmp_path / "missing"))
     assert list(tmp_path.iterdir()) == []
+
+
+def test_unload_if_idle_returns_true_only_when_model_is_actually_unloaded(monkeypatch):
+    class FakeModel:
+        def __init__(self):
+            self.unloaded = False
+            self.model = self
+        def unload_model(self):
+            self.unloaded = True
+
+    fake = FakeModel()
+    monkeypatch.setattr(server, "_model", fake)
+    monkeypatch.setattr(server, "_in_flight", 0)
+    monkeypatch.setattr(server, "_last_used", 0.0)
+    monkeypatch.setattr(server, "IDLE_UNLOAD_S", 10.0)
+    assert server.unload_if_idle() is True
+    assert fake.unloaded is True
+    assert server._model is None
+    assert server.unload_if_idle() is False

@@ -85,6 +85,10 @@ IDLE_UNLOAD_S = float(os.environ.get("WHISPER_IDLE_UNLOAD_S", "0"))
 # started it: once unloaded and idle this long, the process exits cleanly and
 # the router starts it again when it is next needed. 0 (the default) never exits.
 IDLE_EXIT_S = float(os.environ.get("WHISPER_IDLE_EXIT_S", "0"))
+# Exit cleanly right after an idle model unload so systemd (with Restart=always)
+# respawns a fresh lazy process with 0 VRAM, 0 swap, and minimal RSS instead of
+# keeping CUDA context and glibc arenas pinned between sparse bursts.
+EXIT_ON_UNLOAD = os.environ.get("WHISPER_EXIT_ON_UNLOAD", "") == "1"
 # On a GPU shared with other models: refuse to load unless this much VRAM is
 # free, rather than let the driver back the model with system RAM. 0 = no check.
 MIN_FREE_MB = int(os.environ.get("WHISPER_MIN_FREE_MB", "0"))
@@ -230,7 +234,10 @@ def _idle_reaper() -> None:
     while True:
         time.sleep(interval)
         try:
-            unload_if_idle()
+            unloaded = unload_if_idle()
+            if unloaded and EXIT_ON_UNLOAD:
+                print("[whisper-server] exiting after unload to release GPU/heap", flush=True)
+                os._exit(0)
             with _model_lock:
                 leave = should_exit(now=time.time(), last_used=_last_used,
                                     exit_s=IDLE_EXIT_S, in_flight=_in_flight,
