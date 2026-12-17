@@ -181,6 +181,18 @@ class CohereModel:
         if self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
 
+    def vram_mib(self) -> int | None:
+        if self.model is None or not self._torch.cuda.is_available():
+            return None
+        try:
+            used = max(
+                int(self._torch.cuda.memory_reserved()),
+                int(self._torch.cuda.memory_allocated()),
+            )
+            return round(used / 1048576) if used > 0 else None
+        except Exception:
+            return None
+
     def transcribe_cohere(self, wav, *, language: str | None, want_segments: bool,
                           want_words: bool, t0: float, transcript_mode: str | None = None,
                           on_segment=None) -> dict:
@@ -264,6 +276,21 @@ class CohereModel:
         if want_segments:
             result["segments"] = spans
         return result
+
+
+def _loaded_vram_mib() -> int | None:
+    model = _model
+    if model is None:
+        return None
+    fn = getattr(model, "vram_mib", None)
+    if callable(fn):
+        try:
+            val = fn()
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        except Exception:
+            return None
+    return None
 
 
 def free_vram_mb() -> int | None:
@@ -614,8 +641,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/health":
-            self._send(200, {"ok": True, "model": MODEL_NAME, "backend": _active_backend(),
-                             "device": DEVICE, "loaded": _model is not None})
+            payload = {
+                "ok": True,
+                "model": MODEL_NAME,
+                "backend": _active_backend(),
+                "device": DEVICE,
+                "loaded": _model is not None,
+            }
+            vram_mib = _loaded_vram_mib()
+            if vram_mib is not None:
+                payload["vram_mib"] = vram_mib
+            self._send(200, payload)
         elif path == "/v1/models":
             # Open WebUI probes this before it will use a transcription endpoint.
             self._send(200, {

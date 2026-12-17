@@ -712,3 +712,25 @@ def test_cohere_backend_dispatches_and_returns_503_on_unsupported_language(live_
     assert status == 503
     assert "not supported" in json.loads(raw)["error"]
 
+
+def test_health_includes_vram_mib_when_model_reports_it(live_server, monkeypatch):
+    class FakeCohereWithVram:
+        def vram_mib(self):
+            return 4612
+
+    monkeypatch.setattr(server, "_model", FakeCohereWithVram())
+    monkeypatch.setattr(server, "BACKEND", "cohere")
+
+    status, body, _ = _get(live_server, "/health")
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["backend"] == "cohere"
+    assert payload["vram_mib"] == 4612
+
+
+def test_health_omits_vram_mib_when_model_does_not_report_it(live_server, fake_model):
+    status, body, _ = _get(live_server, "/health")
+    assert status == 200
+    assert "vram_mib" not in json.loads(body)
+
+
