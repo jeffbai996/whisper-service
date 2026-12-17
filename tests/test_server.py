@@ -657,3 +657,58 @@ def test_unload_if_idle_returns_true_only_when_model_is_actually_unloaded(monkey
     assert fake.unloaded is True
     assert server._model is None
     assert server.unload_if_idle() is False
+
+
+def test_active_backend_detects_cohere_model_id(monkeypatch):
+    monkeypatch.setattr(server, "BACKEND", "")
+    monkeypatch.setattr(server, "MODEL_NAME", "CohereLabs/cohere-transcribe-2.0")
+    assert server._active_backend() == "cohere"
+    monkeypatch.setattr(server, "MODEL_NAME", "large-v3-turbo")
+    assert server._active_backend() == "faster-whisper"
+    monkeypatch.setattr(server, "BACKEND", "cohere")
+    assert server._active_backend() == "cohere"
+
+
+def test_cohere_language_normalizes_and_rejects_unsupported():
+    assert server._cohere_language(None) is None
+    assert server._cohere_language("auto") is None
+    assert server._cohere_language("zh-CN") == "zh"
+    assert server._cohere_language("EN_us") == "en"
+    with pytest.raises(server.UnsupportedLanguage):
+        server._cohere_language("ru")
+
+
+def test_cohere_backend_dispatches_and_returns_503_on_unsupported_language(live_server, monkeypatch, tmp_path):
+    calls: list[dict] = []
+
+    class FakeCohere:
+        def transcribe_cohere(self, wav, **kwargs):
+            calls.append({"wav": wav, **kwargs})
+            server._cohere_language(kwargs["language"])
+            return {"text": "clean dictation", "language": kwargs["language"] or "auto", "duration": 1.2, "infer_ms": 42}
+
+    monkeypatch.setattr(server, "_model", FakeCohere())
+    monkeypatch.setattr(server, "BACKEND", "cohere")
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"fixture")
+
+    status, raw, _ = _post(
+        live_server,
+        "/transcribe",
+        json.dumps({"path": str(clip), "language": "auto", "transcript_mode": "verbatim"}).encode(),
+        "application/json",
+    )
+    assert status == 200
+    assert json.loads(raw)["text"] == "clean dictation"
+    assert calls[-1]["language"] == "auto"
+    assert calls[-1]["transcript_mode"] == "verbatim"
+
+    status, raw, _ = _post(
+        live_server,
+        "/transcribe",
+        json.dumps({"path": str(clip), "language": "ru"}).encode(),
+        "application/json",
+    )
+    assert status == 503
+    assert "not supported" in json.loads(raw)["error"]
+

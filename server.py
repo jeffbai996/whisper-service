@@ -30,11 +30,13 @@ The server-local `path` form matters: a media library of hundreds of gigabytes
 must not be pushed through an HTTP body to be transcribed.
 
 Env:
-  WHISPER_MODEL    faster-whisper model name or path (default: large-v3-turbo)
+  WHISPER_MODEL    faster-whisper model name/path, or a Cohere Transcribe 2 repo
+                   ID such as CohereLabs/cohere-transcribe-2.0 (default: large-v3-turbo)
+  WHISPER_BACKEND  faster-whisper | cohere (default: auto-detected from WHISPER_MODEL)
+  WHISPER_TRANSCRIPT_MODE
+                   clean | verbatim for Cohere Transcribe 2 (default: clean)
   WHISPER_DEVICE   cuda | cpu (default: cuda)
-  WHISPER_COMPUTE  float16 | int8_float16 | int8 (default: float16 — best
-                   quality on the GPU; int8 is faster but lossy, so we keep
-                   float16 per the "don't compromise whisper" requirement)
+  WHISPER_COMPUTE  float16 | bfloat16 | int8_float16 | int8 (default: float16)
   WHISPER_PORT     native listen port (default: 8771)
   WHISPER_HOST     native bind addr (default: 127.0.0.1 — loopback only)
   WHISPER_IDLE_UNLOAD_S
@@ -67,13 +69,26 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from av import FFmpegError
-from faster_whisper import WhisperModel
-from faster_whisper.audio import decode_audio
+try:
+    from av import FFmpegError
+except ImportError:
+    FFmpegError = RuntimeError  # type: ignore[misc, assignment]
+
+try:
+    from faster_whisper import WhisperModel
+    from faster_whisper.audio import decode_audio
+except ImportError:
+    WhisperModel = None  # type: ignore[assignment]
+    decode_audio = None  # type: ignore[assignment]
 
 MODEL_NAME = os.environ.get("WHISPER_MODEL", "large-v3-turbo")
+BACKEND = os.environ.get("WHISPER_BACKEND", "").strip().lower()
+TRANSCRIPT_MODE = os.environ.get("WHISPER_TRANSCRIPT_MODE", "clean").strip().lower() or "clean"
 DEVICE = os.environ.get("WHISPER_DEVICE", "cuda")
 COMPUTE = os.environ.get("WHISPER_COMPUTE", "float16")
+COHERE_LANGUAGES = frozenset({
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+})
 PORT = int(os.environ.get("WHISPER_PORT", "8771"))
 HOST = os.environ.get("WHISPER_HOST", "127.0.0.1")
 # Docker gateway, NOT 0.0.0.0: 0.0.0.0 also covers the LAN and any VPN
@@ -116,6 +131,141 @@ class GpuBusy(RuntimeError):
     """Not enough free VRAM to load the model without spilling."""
 
 
+class UnsupportedLanguage(RuntimeError):
+    """Requested language is not supported by the active backend."""
+
+
+def _active_backend() -> str:
+    if BACKEND:
+        return BACKEND
+    if "cohere-transcribe" in MODEL_NAME.lower():
+        return "cohere"
+    return "faster-whisper"
+
+
+def _cohere_language(language: str | None) -> str | None:
+    lang = _language_or_none(language)
+    if lang is None:
+        return None
+    base = lang.split("-", 1)[0].split("_", 1)[0].lower()
+    if base not in COHERE_LANGUAGES:
+        raise UnsupportedLanguage(f"language {language!r} is not supported by {MODEL_NAME}")
+    return base
+
+
+class CohereModel:
+    """Adapter around transformers CohereAsrV2ForConditionalGeneration."""
+
+    def __init__(self, model_name: str, *, device: str = "cuda", compute_type: str = "bfloat16"):
+        import torch
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+        dtype_map = {
+            "bfloat16": torch.bfloat16,
+            "bf16": torch.bfloat16,
+            "float16": torch.float16,
+            "fp16": torch.float16,
+            "float32": torch.float32,
+            "fp32": torch.float32,
+        }
+        dtype = torch.float32 if device == "cpu" else dtype_map.get(compute_type.lower(), torch.bfloat16)
+        self._torch = torch
+        self._infer_lock = threading.Lock()
+        self.processor = AutoProcessor.from_pretrained(model_name)
+        self.model = AutoModelForSpeechSeq2Seq.from_pretrained(model_name, dtype=dtype).to(device)
+        self.model.eval()
+
+    def unload_model(self) -> None:
+        self.model = None
+        self.processor = None
+        if self._torch.cuda.is_available():
+            self._torch.cuda.empty_cache()
+
+    def transcribe_cohere(self, wav, *, language: str | None, want_segments: bool,
+                          want_words: bool, t0: float, transcript_mode: str | None = None,
+                          on_segment=None) -> dict:
+        import soundfile as sf
+
+        lang = _cohere_language(language)
+        mode = (transcript_mode or TRANSCRIPT_MODE).strip().lower()
+        if mode not in ("clean", "verbatim"):
+            mode = TRANSCRIPT_MODE if TRANSCRIPT_MODE in ("clean", "verbatim") else "clean"
+
+        if isinstance(wav, str):
+            audio, sr = sf.read(wav, dtype="float32")
+            if getattr(audio, "ndim", 1) > 1:
+                audio = audio.mean(axis=1)
+            duration = len(audio) / float(sr) if sr else 0.0
+        else:
+            audio = wav
+            duration = len(audio) / 16000.0
+
+        if len(audio) == 0:
+            result = {
+                "text": "",
+                "language": lang or "auto",
+                "duration": round(duration, 2),
+                "infer_ms": round((time.time() - t0) * 1000),
+            }
+            if want_segments:
+                result["segments"] = []
+            return result
+
+        with self._infer_lock, self._torch.inference_mode():
+            inputs = self.processor.apply_transcription_request(
+                audio, language=lang, transcript_mode=mode
+            )
+            chunk_index = inputs.get("audio_chunk_index")
+            model_inputs = inputs.to(self.model.device, dtype=self.model.dtype)
+            if want_segments or want_words:
+                outputs = self.model.generate(**model_inputs, return_alignment_logits=True)
+                chunk_texts = self.processor.decode(outputs.sequences, skip_special_tokens=True)
+                aligned = self.processor.align_word_timestamps(
+                    chunk_texts,
+                    outputs.alignment_logits,
+                    model_inputs["attention_mask"],
+                    language=lang,
+                    audio_chunk_index=chunk_index,
+                )
+                entry = aligned[0] if isinstance(aligned, list) else aligned
+                text = (entry.get("text") or "").strip()
+                chunks = entry.get("chunks") or []
+                spans = []
+                if text:
+                    start = round(float(chunks[0]["timestamp"][0]), 3) if chunks else 0.0
+                    end = round(float(chunks[-1]["timestamp"][1]), 3) if chunks else round(duration, 3)
+                    span: dict = {"start": start, "end": end, "text": text}
+                    if want_words:
+                        span["words"] = [
+                            {
+                                "word": c["text"].strip(),
+                                "start": round(float(c["timestamp"][0]), 3),
+                                "end": round(float(c["timestamp"][1]), 3),
+                            }
+                            for c in chunks if c.get("text", "").strip()
+                        ]
+                    spans.append(span)
+            else:
+                outputs = self.model.generate(**model_inputs)
+                decoded = self.processor.decode(
+                    outputs, skip_special_tokens=True, audio_chunk_index=chunk_index
+                )
+                text = (decoded[0] if isinstance(decoded, list) else decoded).strip()
+                spans = []
+
+        if on_segment and text:
+            on_segment(text)
+        result = {
+            "text": text,
+            "language": lang or "auto",
+            "duration": round(duration, 2),
+            "infer_ms": round((time.time() - t0) * 1000),
+        }
+        if want_segments:
+            result["segments"] = spans
+        return result
+
+
 def free_vram_mb() -> int | None:
     try:
         out = subprocess.run([NVIDIA_SMI, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
@@ -135,10 +285,16 @@ def get_model():
                     free = free_vram_mb()
                     if free is not None and free < MIN_FREE_MB:
                         raise GpuBusy(f"{free} MB free, {MIN_FREE_MB} MB needed")
+                backend = _active_backend()
                 t0 = time.time()
-                print(f"[whisper-server] loading model={MODEL_NAME} device={DEVICE} "
-                      f"compute={COMPUTE} ...", flush=True)
-                _model = WhisperModel(MODEL_NAME, device=DEVICE, compute_type=COMPUTE)
+                print(f"[whisper-server] loading backend={backend} model={MODEL_NAME} "
+                      f"device={DEVICE} compute={COMPUTE} ...", flush=True)
+                if backend == "cohere":
+                    _model = CohereModel(MODEL_NAME, device=DEVICE, compute_type=COMPUTE)
+                else:
+                    if WhisperModel is None:
+                        raise RuntimeError("faster-whisper is not installed in this environment")
+                    _model = WhisperModel(MODEL_NAME, device=DEVICE, compute_type=COMPUTE)
                 print(f"[whisper-server] model loaded in {time.time() - t0:.1f}s",
                       flush=True)
     return _model
@@ -219,9 +375,12 @@ def unload_if_idle(now: float | None = None) -> bool:
         # Dropping the reference alone leaves the release to the garbage
         # collector; ctranslate2 frees the GPU allocation immediately on
         # unload_model().
-        inner = getattr(model, "model", None)
-        if inner is not None and hasattr(inner, "unload_model"):
-            inner.unload_model()
+        if hasattr(model, "unload_model"):
+            model.unload_model()
+        else:
+            inner = getattr(model, "model", None)
+            if inner is not None and hasattr(inner, "unload_model"):
+                inner.unload_model()
         del model
         gc.collect()
         _release_freed_memory()
@@ -284,6 +443,9 @@ def _flag_opts(get) -> dict:
         opts["want_words"] = True
     if flag("vad") is not None:
         opts["vad"] = flag("vad")
+    transcript_mode = get("transcript_mode")
+    if transcript_mode:
+        opts["transcript_mode"] = str(transcript_mode)
     return opts
 
 
@@ -331,7 +493,8 @@ def _language_or_none(language: str | None) -> str | None:
 def transcribe(path: str, language: str | None, *, initial_prompt: str | None = None,
                beam_size: int = 5, want_segments: bool = False,
                multilingual: bool = False, want_words: bool = False,
-               vad: bool | None = None, on_segment=None) -> dict:
+               vad: bool | None = None, transcript_mode: str | None = None,
+               on_segment=None) -> dict:
     """Transcribe one file.
 
     `want_segments` returns Whisper's own sentence boundaries with start/end
@@ -351,13 +514,16 @@ def transcribe(path: str, language: str | None, *, initial_prompt: str | None = 
     with _model_input(path) as audio, _using_model() as model:
         return _run(model, audio, language=language, initial_prompt=initial_prompt,
                     beam_size=beam_size, want_segments=want_segments or want_words,
-                    multilingual=multilingual, t0=t0, want_words=want_words, vad=vad, on_segment=on_segment)
+                    multilingual=multilingual, t0=t0, want_words=want_words, vad=vad,
+                    transcript_mode=transcript_mode, on_segment=on_segment)
 
 
 @contextlib.contextmanager
 def _model_input(path):
     """Decode small browser recordings directly into Whisper's mono sample array."""
-    if path.lower().endswith((".webm", ".m4a", ".mp4", ".ogg", ".wav")) and os.path.getsize(path) <= 8 * 1024 * 1024:
+    if (decode_audio is not None and _active_backend() == "faster-whisper"
+            and path.lower().endswith((".webm", ".m4a", ".mp4", ".ogg", ".wav"))
+            and os.path.getsize(path) <= 8 * 1024 * 1024):
         try:
             audio = decode_audio(path)
         except (FFmpegError, ValueError, RuntimeError, ZeroDivisionError):
@@ -378,8 +544,19 @@ def _model_input(path):
 
 def _run(model, wav: str, *, language: str | None, initial_prompt: str | None,
          beam_size: int, want_segments: bool, multilingual: bool, t0: float,
-         want_words: bool = False, vad: bool | None = None, on_segment=None) -> dict:
+         want_words: bool = False, vad: bool | None = None,
+         transcript_mode: str | None = None, on_segment=None) -> dict:
     """Decode one wav with a model the caller holds."""
+    if hasattr(model, "transcribe_cohere"):
+        return model.transcribe_cohere(
+            wav,
+            language=language,
+            want_segments=want_segments,
+            want_words=want_words,
+            t0=t0,
+            transcript_mode=transcript_mode,
+            on_segment=on_segment,
+        )
     segments, info = model.transcribe(
         wav,
         language=_language_or_none(language),
@@ -437,8 +614,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/health":
-            self._send(200, {"ok": True, "model": MODEL_NAME, "device": DEVICE,
-                             "loaded": _model is not None})
+            self._send(200, {"ok": True, "model": MODEL_NAME, "backend": _active_backend(),
+                             "device": DEVICE, "loaded": _model is not None})
         elif path == "/v1/models":
             # Open WebUI probes this before it will use a transcription endpoint.
             self._send(200, {
@@ -469,6 +646,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "not found"})
         except GpuBusy as e:
             self._send(503, {"error": f"GPU busy: {e}"})
+        except UnsupportedLanguage as e:
+            self._send(503, {"error": str(e)})
         except Exception as e:
             self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
@@ -518,6 +697,7 @@ class Handler(BaseHTTPRequestHandler):
                 multilingual=req.get("multilingual") is True,
                 want_words=req.get("words") is True,
                 vad=req["vad"] if isinstance(req.get("vad"), bool) else None,
+                transcript_mode=req.get("transcript_mode"),
             )
             return
         if ctype.startswith("multipart/form-data"):

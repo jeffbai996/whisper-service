@@ -56,7 +56,7 @@ LOCAL_URL = os.environ.get("WHISPER_LOCAL_URL", "").strip().rstrip("/")
 LOCAL_START = shlex.split(os.environ.get("WHISPER_LOCAL_START", ""))
 LOCAL_WAIT_S = float(os.environ.get("WHISPER_LOCAL_WAIT_S", "180"))
 # JSON options of server.py's path form that its upload form also accepts.
-UPLOAD_FIELDS = ("language", "initial_prompt", "beam_size", "segments", "words", "vad")
+UPLOAD_FIELDS = ("language", "initial_prompt", "beam_size", "segments", "words", "vad", "transcript_mode")
 
 
 def _field_value(value) -> str:
