@@ -225,3 +225,119 @@ def test_the_upload_is_built_when_the_request_moves_to_a_remote_server(tmp_path)
     sent = [call for call in upstreams.calls if call[1].endswith("/transcribe")]
     assert [call[0] for call in sent] == [B]
     assert sent[0][3]["Content-type"].startswith("multipart/form-data") and b"RIFF...." in sent[0][2]
+
+
+# -- unexpected fallback alerting ---------------------------------------------
+
+
+def _recording_alerter(tmp_path=None, cooldown_s=1800.0):
+    sent = []
+    now = [100.0]
+
+    def opener(request, timeout=None):
+        sent.append({
+            "url": request.full_url,
+            "headers": dict(request.header_items()),
+            "body": json.loads(request.data.decode()),
+        })
+        resp = io.BytesIO(b'{"ok": true}')
+        resp.status = 200
+        return resp
+
+    token_file = ""
+    if tmp_path is not None:
+        env_file = tmp_path / "alert.env"
+        env_file.write_text('OTHER=1\nALERT_SECRET="s3cr3t-token"\n', encoding="utf-8")
+        token_file = str(env_file)
+
+    alerter = router.FallbackAlerter(
+        "http://alerts.local/api/alert",
+        token_file=token_file,
+        token_key="ALERT_SECRET" if token_file else "",
+        cooldown_s=cooldown_s,
+        opener=opener,
+        clock=lambda: now[0],
+        async_send=False,
+    )
+    return alerter, sent, now
+
+
+def test_unexpected_secondary_fallback_alerts_once_per_cooldown(tmp_path):
+    alerter, sent, now = _recording_alerter(tmp_path, cooldown_s=1800.0)
+    upstreams = Upstreams({A: "down", B: OK})
+
+    status, _, _, used = router.handle_post(
+        "/transcribe", "", b"x", "multipart/form-data; boundary=x", [A, B],
+        opener=upstreams, alerter=alerter,
+    )
+    assert (status, used) == (200, B)
+    assert len(sent) == 1
+    assert sent[0]["headers"]["X-alert-token"] == "s3cr3t-token"
+    assert sent[0]["body"]["title"] == "Transcribe router fallback"
+    assert A in sent[0]["body"]["text"] and B in sent[0]["body"]["text"]
+
+    # Within cooldown: suppressed
+    now[0] += 600.0
+    router.handle_post(
+        "/transcribe", "", b"x", "multipart/form-data; boundary=x", [A, B],
+        opener=upstreams, alerter=alerter,
+    )
+    assert len(sent) == 1
+
+    # After cooldown expires: alerts again
+    now[0] += 1300.0
+    router.handle_post(
+        "/transcribe", "", b"x", "multipart/form-data; boundary=x", [A, B],
+        opener=upstreams, alerter=alerter,
+    )
+    assert len(sent) == 2
+
+
+def test_expected_unsupported_language_delegation_does_not_alert():
+    alerter, sent, _ = _recording_alerter()
+
+    def opener(request, timeout=None):
+        if request.full_url == A + "/health":
+            resp = io.BytesIO(b'{"ok": true}')
+            resp.status, resp.headers = 200, {"Content-Type": "application/json"}
+            return resp
+        if request.full_url.startswith(A):
+            raise urllib.error.HTTPError(
+                request.full_url, 503, "Service Unavailable",
+                {"Content-Type": "application/json"},
+                io.BytesIO(b'{"error": "unsupported language \'ru\'"}'),
+            )
+        return Upstreams({B: OK})(request, timeout)
+
+    status, _, _, used = router.handle_post(
+        "/transcribe", "", b"x", "multipart/form-data; boundary=x", [A, B],
+        opener=opener, alerter=alerter,
+    )
+    assert (status, used) == (200, B)
+    assert sent == []
+
+
+def test_local_last_resort_fallback_always_alerts():
+    alerter, sent, _ = _recording_alerter()
+    local = Local(Upstreams({A: "down", B: (500, b'{"error": "oom"}')}))
+    status, _, _, used = router.handle_post(
+        "/transcribe", "", b"x", "multipart/form-data; boundary=x", [A, B],
+        opener=local.opener,
+        local=router.LocalFallback(LOCAL, local.start, wait_s=5, sleep=lambda s: None),
+        alerter=alerter,
+    )
+    assert (status, used) == (200, LOCAL)
+    assert len(sent) == 1
+    assert sent[0]["body"]["title"] == "Transcribe router local fallback"
+    assert LOCAL in sent[0]["body"]["text"]
+
+
+def test_primary_success_never_alerts():
+    alerter, sent, _ = _recording_alerter()
+    status, _, _, used = router.handle_post(
+        "/transcribe", "", b"x", "multipart/form-data; boundary=x", [A, B],
+        opener=Upstreams({A: OK, B: OK}), alerter=alerter,
+    )
+    assert (status, used) == (200, A)
+    assert sent == []
+

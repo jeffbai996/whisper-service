@@ -55,6 +55,13 @@ UPLOAD_SHRINK_BYTES = 25 * 1024 * 1024
 LOCAL_URL = os.environ.get("WHISPER_LOCAL_URL", "").strip().rstrip("/")
 LOCAL_START = shlex.split(os.environ.get("WHISPER_LOCAL_START", ""))
 LOCAL_WAIT_S = float(os.environ.get("WHISPER_LOCAL_WAIT_S", "180"))
+ALERT_URL = os.environ.get("WHISPER_ALERT_URL", "").strip()
+ALERT_TOKEN = os.environ.get("WHISPER_ALERT_TOKEN", "").strip()
+ALERT_TOKEN_FILE = os.environ.get("WHISPER_ALERT_TOKEN_FILE", "").strip()
+ALERT_TOKEN_KEY = os.environ.get("WHISPER_ALERT_TOKEN_KEY", "").strip()
+ALERT_TOKEN_HEADER = os.environ.get("WHISPER_ALERT_TOKEN_HEADER", "X-Alert-Token").strip() or "X-Alert-Token"
+ALERT_COOLDOWN_S = float(os.environ.get("WHISPER_ALERT_COOLDOWN_S", "1800"))
+ALERT_TIMEOUT_S = 5.0
 # JSON options of server.py's path form that its upload form also accepts.
 UPLOAD_FIELDS = ("language", "initial_prompt", "beam_size", "segments", "words", "vad", "transcript_mode")
 
@@ -85,27 +92,130 @@ def audio_bytes(path: Path) -> tuple[bytes, str]:
         return target.read_bytes(), "audio.ogg"
 
 
+def _error_detail(raw: bytes) -> str:
+    text = raw[:512].decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return str(parsed["error"])[:200]
+    except ValueError:
+        pass
+    return text[:200]
+
+
+def _forward_one(method: str, path: str, body: bytes | None, content_type: str | None, base: str, *,
+                 opener=urllib.request.urlopen, timeout: float = TIMEOUT_S) -> tuple[int, str, bytes, str | None, str | None]:
+    headers = {"Content-Type": content_type} if content_type else {}
+    request = urllib.request.Request(base + path, data=body, headers=headers, method=method)
+    try:
+        response = opener(request, timeout=timeout)
+        content = response.headers.get("Content-Type", "application/json")
+        if (path.startswith("/transcribe?") and parse_qs(urlsplit(path).query).get("stream") == ["1"]
+                and content.split(";")[0] == "application/x-ndjson"):
+            return response.status, content, response, base, None
+        with response:
+            return response.status, content, response.read(), base, None
+    except urllib.error.HTTPError as error:
+        if error.code >= 500:
+            try:
+                detail = _error_detail(error.read())
+            except Exception:
+                detail = ""
+            reason = f"HTTP {error.code}: {detail}" if detail else f"HTTP {error.code}"
+            return error.code, "application/json", b"", None, reason
+        return error.code, error.headers.get("Content-Type", "application/json"), error.read(), base, None
+    except (urllib.error.URLError, OSError, TimeoutError) as error:
+        return 503, "application/json", b"", None, str(error)[:160] or type(error).__name__
+
+
 def forward(method: str, path: str, body: bytes | None, content_type: str | None, upstreams: list[str], *,
             opener=urllib.request.urlopen, timeout: float = TIMEOUT_S) -> tuple[int, str, bytes, str | None]:
     """(status, content type, body, upstream used) from the first upstream that answers."""
     for base in upstreams:
-        headers = {"Content-Type": content_type} if content_type else {}
-        request = urllib.request.Request(base + path, data=body, headers=headers, method=method)
-        try:
-            response = opener(request, timeout=timeout)
-            content = response.headers.get("Content-Type", "application/json")
-            if (path.startswith("/transcribe?") and parse_qs(urlsplit(path).query).get("stream") == ["1"]
-                    and content.split(";")[0] == "application/x-ndjson"):
-                return response.status, content, response, base
-            with response:
-                return response.status, content, response.read(), base
-        except urllib.error.HTTPError as error:
-            if error.code >= 500:
-                continue
-            return error.code, error.headers.get("Content-Type", "application/json"), error.read(), base
-        except (urllib.error.URLError, OSError, TimeoutError):
-            continue
+        status, content, data, used, _ = _forward_one(method, path, body, content_type, base,
+                                                      opener=opener, timeout=timeout)
+        if used is not None:
+            return status, content, data, used
     return 503, "application/json", json.dumps({"error": "no transcription server answered"}).encode(), None
+
+
+def _read_env_file_value(path: str, key: str) -> str:
+    if not path or not key:
+        return ""
+    prefix = f"{key}="
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if stripped.startswith(prefix):
+                    return stripped[len(prefix):].strip().strip('"').strip("'")
+    except OSError:
+        return ""
+    return ""
+
+
+class FallbackAlerter:
+    """Rate-limited, best-effort webhook alerter for unexpected router fallbacks."""
+
+    def __init__(self, url: str, *, token: str = "", token_file: str = "", token_key: str = "",
+                 token_header: str = ALERT_TOKEN_HEADER, cooldown_s: float = ALERT_COOLDOWN_S,
+                 opener=urllib.request.urlopen, clock=time.monotonic, async_send: bool = True):
+        self.url = url.strip()
+        self.token = token
+        self.token_file = token_file
+        self.token_key = token_key
+        self.token_header = token_header or "X-Alert-Token"
+        self.cooldown_s = max(0.0, float(cooldown_s))
+        self.opener = opener
+        self.clock = clock
+        self.async_send = async_send
+        self.lock = threading.Lock()
+        self._last_sent: dict[str, float] = {}
+
+    def _resolve_token(self) -> str:
+        if self.token:
+            return self.token
+        return _read_env_file_value(self.token_file, self.token_key)
+
+    def _deliver(self, title: str, text: str, severity: str) -> bool:
+        headers = {"Content-Type": "application/json"}
+        token = self._resolve_token()
+        if token:
+            headers[self.token_header] = token
+        payload = json.dumps({"title": title, "text": text, "severity": severity}).encode()
+        req = urllib.request.Request(self.url, data=payload, headers=headers, method="POST")
+        try:
+            with self.opener(req, timeout=ALERT_TIMEOUT_S) as resp:
+                return getattr(resp, "status", 200) < 300
+        except Exception as error:
+            print(f"[whisper-router] fallback alert failed ({error})", flush=True)
+            return False
+
+    def notify(self, key: str, title: str, text: str, *, severity: str = "warn") -> bool:
+        if not self.url:
+            return False
+        now = self.clock()
+        with self.lock:
+            last = self._last_sent.get(key)
+            if last is not None and (now - last) < self.cooldown_s:
+                return False
+            self._last_sent[key] = now
+        if self.async_send:
+            threading.Thread(target=self._deliver, args=(title, text, severity), daemon=True).start()
+            return True
+        return self._deliver(title, text, severity)
+
+
+ALERTER = FallbackAlerter(
+    ALERT_URL,
+    token=ALERT_TOKEN,
+    token_file=ALERT_TOKEN_FILE,
+    token_key=ALERT_TOKEN_KEY,
+    token_header=ALERT_TOKEN_HEADER,
+    cooldown_s=ALERT_COOLDOWN_S,
+) if ALERT_URL else None
 
 
 class LocalFallback:
@@ -160,6 +270,23 @@ def on_this_host(base: str) -> bool:
     return urlsplit(base).hostname in {"127.0.0.1", "localhost", "::1"}
 
 
+def _send_with_reason(target: str, body, content_type: str, upstreams: list[str],
+                      opener) -> tuple[tuple[int, str, bytes, str | None], str | None]:
+    primary_reason: str | None = None
+    for idx, base in enumerate(upstreams):
+        if not answers(base, opener):
+            if idx == 0:
+                primary_reason = "health probe failed"
+            continue
+        data, kind = body(base) if callable(body) else (body, content_type)
+        status, ctype, payload, used, reason = _forward_one("POST", target, data, kind, base, opener=opener)
+        if used is not None:
+            return (status, ctype, payload, used), primary_reason
+        if idx == 0 and reason:
+            primary_reason = reason
+    return (503, "application/json", json.dumps({"error": "no transcription server answered"}).encode(), None), primary_reason
+
+
 def send(target: str, body, content_type: str, upstreams: list[str], opener) -> tuple[int, str, bytes, str | None]:
     """POST to each upstream in turn, skipping ones that do not answer the probe.
 
@@ -167,18 +294,49 @@ def send(target: str, body, content_type: str, upstreams: list[str], opener) -> 
     (body, content type), so a path request becomes an upload only for a
     server on another host.
     """
-    for base in upstreams:
-        if not answers(base, opener):
-            continue
-        data, kind = body(base) if callable(body) else (body, content_type)
-        result = forward("POST", target, data, kind, [base], opener=opener)
-        if result[3] is not None:
-            return result
-    return 503, "application/json", json.dumps({"error": "no transcription server answered"}).encode(), None
+    return _send_with_reason(target, body, content_type, upstreams, opener)[0]
+
+
+def _maybe_alert_fallback(alerter: FallbackAlerter | None, *, path: str, upstreams: list[str],
+                          used: str | None, status: int, primary_reason: str | None,
+                          local: LocalFallback | None, local_used: bool) -> None:
+    if alerter is None or not upstreams:
+        return
+    primary = upstreams[0]
+    if used == primary:
+        return
+    reason = primary_reason or "unavailable"
+    if local_used:
+        target = local.url if local is not None else "local"
+        alerter.notify(
+            f"local:{PORT}:{target}",
+            "Transcribe router local fallback",
+            f"router :{PORT} exhausted upstreams ({reason}) -> local fallback {target} ({path}, HTTP {status})",
+            severity="warn",
+        )
+        return
+    if used is None:
+        alerter.notify(
+            f"exhausted:{PORT}",
+            "Transcribe router unavailable",
+            f"router :{PORT} had no healthy upstream ({reason}) for {path} (HTTP {status})",
+            severity="warn",
+        )
+        return
+    # Explicit unsupported-language 503 from a subset-language primary is expected delegation.
+    if "unsupported language" in reason.lower():
+        return
+    alerter.notify(
+        f"secondary:{PORT}:{primary}->{used}",
+        "Transcribe router fallback",
+        f"router :{PORT} bypassed primary {primary} ({reason}) -> served by {used} ({path}, HTTP {status})",
+        severity="warn",
+    )
 
 
 def handle_post(path: str, query: str, body: bytes, content_type: str, upstreams: list[str], *,
-                opener=urllib.request.urlopen, local: LocalFallback | None = None) -> tuple[int, str, bytes, str | None]:
+                opener=urllib.request.urlopen, local: LocalFallback | None = None,
+                alerter: FallbackAlerter | None = None) -> tuple[int, str, bytes, str | None]:
     payload = body
     if path == "/transcribe" and content_type.startswith("application/json"):
         try:
@@ -199,10 +357,22 @@ def handle_post(path: str, query: str, body: bytes, content_type: str, upstreams
                 upload.append(multipart(data, name, fields))
             return upload[0]
     target = path + (f"?{query}" if query else "")
-    result = send(target, payload, content_type, upstreams, opener)
+    result, primary_reason = _send_with_reason(target, payload, content_type, upstreams, opener)
+    local_used = False
     if result[3] is None and local is not None and local.ensure(opener):
+        local_used = True
         data, kind = payload(local.url) if callable(payload) else (payload, content_type)
-        return forward("POST", target, data, kind, [local.url], opener=opener)
+        result = forward("POST", target, data, kind, [local.url], opener=opener)
+    _maybe_alert_fallback(
+        alerter,
+        path=path,
+        upstreams=upstreams,
+        used=result[3],
+        status=result[0],
+        primary_reason=primary_reason,
+        local=local,
+        local_used=local_used,
+    )
     return result
 
 
@@ -257,7 +427,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         try:
             status, content_type, payload, used = handle_post(parts.path, parts.query, body,
-                                                              self.headers.get("Content-Type", ""), UPSTREAMS, local=LOCAL)
+                                                              self.headers.get("Content-Type", ""), UPSTREAMS,
+                                                              local=LOCAL, alerter=ALERTER)
         except Exception as error:  # a broken local file or ffmpeg failure is this request's error only
             status, content_type, payload, used = 500, "application/json", json.dumps(
                 {"error": f"{type(error).__name__}: {error}"}).encode(), None
